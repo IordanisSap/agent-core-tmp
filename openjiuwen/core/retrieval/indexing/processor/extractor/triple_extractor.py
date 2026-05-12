@@ -11,6 +11,7 @@ from collections import defaultdict
 from typing import Any, List
 
 from json_repair import repair_json
+import json
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.common.exception.errors import BaseError, build_error
@@ -370,9 +371,7 @@ You are given the following Text:
 You are given the following extracted Triples:
 {triples}
 """
-        triples_text = "".join(
-            f"{t.subject} {t.predicate} {t.object}\n" for t in triples
-        )
+        triples_text = json.dumps([[t.subject, t.predicate, t.object] for t in triples], ensure_ascii=False, indent=2)
         return prompt_template.format(passage=passage, triples=triples_text)
 
     def _parse_triples(self, content: str, doc_id: str, chunk_id: str) -> tuple[List[Triple], bool]:
