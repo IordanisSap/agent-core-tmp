@@ -3,10 +3,11 @@
 """
 Triple Extractor Implementation
 
-Uses LLM for triple extraction.
+Uses LLM for triple extraction and optional triple validation.
 """
 
 import asyncio
+from collections import defaultdict
 from typing import Any, List
 
 from json_repair import repair_json
@@ -20,7 +21,7 @@ from openjiuwen.core.retrieval.indexing.processor.extractor.base import Extracto
 
 
 class TripleExtractor(Extractor):
-    """Triple extractor implementation using LLM for OpenIE triple extraction"""
+    """Triple extractor with triple validation using LLM for OpenIE triple extraction"""
 
     def __init__(
         self,
@@ -50,7 +51,7 @@ class TripleExtractor(Extractor):
         **kwargs,
     ) -> List[Triple]:
         """
-        Extract triples from chunks via parallel LLM calls.
+        Extract and validate triples from chunks via parallel LLM calls.
 
         On any failure, raises the first error in chunk order (``BaseError`` is re-raised
         unchanged; other exceptions are wrapped).
@@ -142,7 +143,66 @@ class TripleExtractor(Extractor):
                 cause=first_error,
             ) from first_error
 
-        return all_triples
+        return await self._validate_all_triples(all_triples, chunks)
+
+    async def _validate_all_triples(
+        self, triples: List[Triple], chunks: List[TextChunk]
+    ) -> List[Triple]:
+        
+        if not triples:
+            return []
+
+        triples_by_chunk: dict[str, List[Triple]] = defaultdict(list)
+        for t in triples:
+            chunk_id = t.metadata.get("chunk_id")
+            if chunk_id:
+                triples_by_chunk[chunk_id].append(t)
+
+        async def _validate_chunk_group(
+            chunk: TextChunk, chunk_triples: List[Triple]
+        ) -> List[Triple]:
+            async with self.limiter:
+                try:
+                    prompt = self._build_validation_prompt(chunk.text, chunk_triples)
+                    messages = [{"role": "user", "content": prompt}]
+
+                    completion = await self.llm_client.invoke(
+                        messages=messages,
+                        temperature=self.temperature,
+                    )
+
+                    validated, parse_success = self._parse_triples(
+                        completion.content, chunk.doc_id, chunk.id_
+                    )
+                    if not parse_success:
+                        raise build_error(
+                            StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
+                            error_msg=(
+                                f"{chunk.id_}: LLM response could not be parsed as valid triple JSON"
+                            ),
+                        )
+                    return validated
+
+                except Exception as e:
+                    logger.error(f"Failed to validate triples for chunk {chunk.id_}: {e}")
+                    return []
+
+        tasks = []
+        for chunk in chunks:
+            chunk_triples = triples_by_chunk.get(chunk.id_)
+            if chunk_triples:
+                tasks.append(asyncio.create_task(_validate_chunk_group(chunk, chunk_triples)))
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        valid_triples: List[Triple] = []
+        for result in results:
+            if isinstance(result, Exception):
+                logger.error(f"Validation task failed: {result}")
+                continue
+            valid_triples.extend(result)
+
+        return valid_triples
 
     def _build_prompt(self, passage: str, title: str = "") -> str:
         """
@@ -261,6 +321,59 @@ Passage:
 {passage}
 """
         return prompt_template.format(passage=passage, title=title or "Untitled")
+
+    def _build_validation_prompt(self, passage: str, triples: List[Triple]) -> str:
+        """
+        Build the triple-validation prompt for the LLM.
+
+        Args:
+            passage: Chunk body text.
+            triples: Candidate triples to validate.
+
+        Returns:
+            Rendered prompt string.
+        """
+        prompt_template = """# Instruction
+
+You are an OpenIE triple validator.
+Given the Text and Candidate Triples, output only the triples that are directly supported by the text.
+Modify predicates where needed for correctness or clarity
+Drop triples that rely on outside knowledge, mismatch dates/numbers/places
+or are not necessarily true based on the text.
+
+Validate the following list of triples based on the rules above.
+
+Return only the valid triples in one valid JSON object in this format:
+{{
+  "triples": [
+    ["subject1", "predicate1", "object1"],
+    ["subject2", "predicate2", "object2"]
+  ]
+}}
+
+Requirements:
+- Output valid JSON only. Do not use markdown, comments, or extra text.
+- Return exactly one top-level JSON object.
+- The top-level object must contain exactly one key: "triples".
+- "triples" must be a JSON array.
+- Each item in "triples" must be a JSON array of exactly three strings.
+- Do not output tuples, objects, or arrays with more than three elements inside "triples".
+- Use double quotes for all JSON strings.
+- If no valid triples are found, return {{"triples": []}}.
+- Prefer triples that use at least one, and preferably two, named entities from the title or passage.
+- Keep entity and predicate wording consistent with the source language.
+- Do not include duplicate triples.
+
+You are given the following Text:
+{passage}
+
+You are given the following extracted Triples:
+{triples}
+"""
+        triples_text = "".join(
+            f"{t.subject} {t.predicate} {t.object}\n" for t in triples
+        )
+        return prompt_template.format(passage=passage, triples=triples_text)
 
     def _parse_triples(self, content: str, doc_id: str, chunk_id: str) -> tuple[List[Triple], bool]:
         """
