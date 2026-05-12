@@ -30,6 +30,7 @@ class TripleExtractor(Extractor):
         model_name: str,
         temperature: float = 0.0,
         max_concurrent: int = 50,
+        validate: bool = False,
         **kwargs,
     ):
         """
@@ -40,11 +41,13 @@ class TripleExtractor(Extractor):
             model_name: Model name
             temperature: Temperature parameter
             max_concurrent: Maximum concurrency, defaults to 50
+            validate: Whether to validate extracted triples via LLM
         """
         self.llm_client = llm_client
         self.model_name = model_name
         self.temperature = temperature
         self.limiter = asyncio.Semaphore(max_concurrent)
+        self.validate = validate
 
     async def extract(
         self,
@@ -69,43 +72,111 @@ class TripleExtractor(Extractor):
                 extraction or parsing fails.
         """
 
+        all_triples = await self._extract_internal(chunks)
+
+        if not self.validate:
+            return all_triples
+        
+        return await self._validate_internal(all_triples, chunks)
+    
+
+    async def _invoke_and_parse(self, prompt: str, chunk: TextChunk) -> List[Triple]:
+        """
+        Call the LLM and parse output
+
+        Args:
+            prompt: Prompt to be given to the LLM.
+            chunk: Text chunk given as context
+
+        Returns:
+            Parsed response of the LLM
+        """
+
+        messages = [{"role": "user", "content": prompt}]
+        
+        completion = await self.llm_client.invoke(
+            messages=messages,
+            temperature=self.temperature,
+        )
+
+        triples, parse_success = self._parse_triples(
+            completion.content, chunk.doc_id, chunk.id_
+        )
+        
+        if not parse_success:
+            raise build_error(
+                StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
+                error_msg=(
+                    f"{chunk.id_}: LLM response could not be parsed as valid triple JSON"
+                ),
+            )
+        return triples
+
+    async def _gather_results(
+        self, tasks: list[asyncio.Task], chunks: List[TextChunk]
+    ) -> List[Triple]:
+        """
+        Await tasks concurrently, handle exceptions, and gather the resulting triples.
+
+        Args:
+            tasks: List of asyncio tasks executing the LLM requests.
+            chunks: List of text chunks corresponding to the tasks.
+
+        Returns:
+            A flattened list of all triples gathered from the successful tasks.
+
+        Raises:
+            BaseError: Re-raises the first encountered BaseError or wraps a standard 
+                Exception into a RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR.
+        """
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        all_triples: List[Triple] = []
+        first_error: BaseError | Exception | None = None
+        first_error_chunk_id: str | None = None
+
+        for idx, result in enumerate(results):
+            chunk_id = chunks[idx].id_
+            
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+            if isinstance(result, Exception):
+                logger.error(f"Task failed for chunk {chunk_id}: {result}")
+                if first_error is None:
+                    first_error = result
+                    first_error_chunk_id = chunk_id
+                continue
+            
+            all_triples.extend(result)
+
+        if first_error is not None:
+            if isinstance(first_error, BaseError):
+                raise first_error
+            raise build_error(
+                StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
+                error_msg=f"{first_error_chunk_id}: {first_error}",
+                cause=first_error,
+            ) from first_error
+            
+        return all_triples
+
+
+
+    async def _extract_internal(self, chunks: List[TextChunk]) -> List[Triple]:
+        """
+        Execute the internal concurrent extraction of triples across all provided chunks.
+
+        Args:
+            chunks: List of text chunks to extract triples from.
+
+        Returns:
+            All triples merged from successful chunk results.
+        """
         async def _extract_chunk(chunk: TextChunk) -> List[Triple]:
-            """
-            Invoke LLM and parse triples for a single chunk.
-
-            Args:
-                chunk: Text chunk to process.
-
-            Returns:
-                Extracted triples for this chunk.
-
-            Raises:
-                BaseError: On invalid LLM output or failed invoke (after wrapping).
-            """
-
             async with self.limiter:
                 try:
-                    # Build prompt
                     prompt = self._build_prompt(chunk.text, chunk.metadata.get("title", ""))
-                    messages = [{"role": "user", "content": prompt}]
-
-                    # Call LLM
-                    completion = await self.llm_client.invoke(
-                        messages=messages,
-                        temperature=self.temperature,
-                    )
-
-                    # Parse result
-                    triples, parse_success = self._parse_triples(completion.content, chunk.doc_id, chunk.id_)
-                    if not parse_success:
-                        raise build_error(
-                            StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
-                            error_msg=(
-                                f"{chunk.id_}: LLM response could not be parsed as valid triple JSON"
-                            ),
-                        )
-                    return triples
-
+                    return await self._invoke_and_parse(prompt, chunk)
                 except BaseError:
                     raise
                 except Exception as e:
@@ -117,39 +188,21 @@ class TripleExtractor(Extractor):
                     ) from e
 
         tasks = [asyncio.create_task(_extract_chunk(chunk)) for chunk in chunks]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        return await self._gather_results(tasks, chunks)
 
-        all_triples: List[Triple] = []
-        first_error: BaseError | Exception | None = None
-        first_error_chunk_id: str | None = None
-
-        for idx, result in enumerate(results):
-            chunk_id = chunks[idx].id_
-            if isinstance(result, BaseException) and not isinstance(result, Exception):
-                raise result
-            if isinstance(result, Exception):
-                logger.error(f"Task failed for chunk {chunk_id}: {result}")
-                if first_error is None:
-                    first_error = result
-                    first_error_chunk_id = chunk_id
-                continue
-            all_triples.extend(result)
-
-        if first_error is not None:
-            if isinstance(first_error, BaseError):
-                raise first_error
-            raise build_error(
-                StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
-                error_msg=f"{first_error_chunk_id}: {first_error}",
-                cause=first_error,
-            ) from first_error
-
-        return await self._validate_all_triples(all_triples, chunks)
-
-    async def _validate_all_triples(
+    async def _validate_internal(
         self, triples: List[Triple], chunks: List[TextChunk]
     ) -> List[Triple]:
-        
+        """
+        Group candidate triples by their source chunk and validate them concurrently via the LLM.
+
+        Args:
+            triples: List of previously extracted candidate triples.
+            chunks: List of text chunks that serve as the ground truth context.
+
+        Returns:
+            A filtered list of valid triples that are directly supported by the text.
+        """
         if not triples:
             return []
 
@@ -159,51 +212,28 @@ class TripleExtractor(Extractor):
             if chunk_id:
                 triples_by_chunk[chunk_id].append(t)
 
-        async def _validate_chunk_group(
-            chunk: TextChunk, chunk_triples: List[Triple]
-        ) -> List[Triple]:
+        async def _validate_chunk(chunk: TextChunk, chunk_triples: List[Triple]) -> List[Triple]:
             async with self.limiter:
                 try:
                     prompt = self._build_validation_prompt(chunk.text, chunk_triples)
-                    messages = [{"role": "user", "content": prompt}]
-
-                    completion = await self.llm_client.invoke(
-                        messages=messages,
-                        temperature=self.temperature,
-                    )
-
-                    validated, parse_success = self._parse_triples(
-                        completion.content, chunk.doc_id, chunk.id_
-                    )
-                    if not parse_success:
-                        raise build_error(
-                            StatusCode.RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR,
-                            error_msg=(
-                                f"{chunk.id_}: LLM response could not be parsed as valid triple JSON"
-                            ),
-                        )
-                    return validated
-
+                    return await self._invoke_and_parse(prompt, chunk)
                 except Exception as e:
+                    # TODO: Check if ok or just throw the error -> Validation swallows errors to save partial progress
                     logger.error(f"Failed to validate triples for chunk {chunk.id_}: {e}")
                     return []
 
         tasks = []
+        valid_chunks = []
         for chunk in chunks:
             chunk_triples = triples_by_chunk.get(chunk.id_)
             if chunk_triples:
-                tasks.append(asyncio.create_task(_validate_chunk_group(chunk, chunk_triples)))
+                tasks.append(asyncio.create_task(_validate_chunk(chunk, chunk_triples)))
+                valid_chunks.append(chunk)
 
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if not tasks:
+            return []
 
-        valid_triples: List[Triple] = []
-        for result in results:
-            if isinstance(result, Exception):
-                logger.error(f"Validation task failed: {result}")
-                continue
-            valid_triples.extend(result)
-
-        return valid_triples
+        return await self._gather_results(tasks, valid_chunks)
 
     def _build_prompt(self, passage: str, title: str = "") -> str:
         """
@@ -325,7 +355,7 @@ Passage:
 
     def _build_validation_prompt(self, passage: str, triples: List[Triple]) -> str:
         """
-        Build the triple-validation prompt for the LLM.
+        Build the triple validation prompt for the LLM.
 
         Args:
             passage: Chunk body text.
