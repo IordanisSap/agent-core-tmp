@@ -90,6 +90,10 @@ class TripleExtractor(Extractor):
 
         Returns:
             Parsed response of the LLM
+
+        Raises:
+            BaseError: Specifically `RETRIEVAL_KB_TRIPLE_EXTRACTION_PROCESS_ERROR`, 
+                raised if the LLM's response cannot be parsed into valid JSON.
         """
 
         messages = [{"role": "user", "content": prompt}]
@@ -116,7 +120,7 @@ class TripleExtractor(Extractor):
         self, tasks: list[asyncio.Task], chunks: List[TextChunk]
     ) -> List[Triple]:
         """
-        Await tasks concurrently, handle exceptions, and gather the resulting triples.
+        Await tasks, handle exceptions, and gather the resulting triples.
 
         Args:
             tasks: List of asyncio tasks executing the LLM requests.
@@ -164,15 +168,32 @@ class TripleExtractor(Extractor):
 
     async def _extract_internal(self, chunks: List[TextChunk]) -> List[Triple]:
         """
-        Execute the internal concurrent extraction of triples across all provided chunks.
+        Execute the internal extraction of triples across all provided chunks.
 
         Args:
             chunks: List of text chunks to extract triples from.
 
         Returns:
             All triples merged from successful chunk results.
+        
+        Raises:
+            BaseError: Propagates any `BaseError` from parsing, or wraps unexpected 
+                system/network exceptions into a `BaseError`.
         """
         async def _extract_chunk(chunk: TextChunk) -> List[Triple]:
+            """
+            Process a single text chunk to extract triples.
+
+            Args:
+                chunk: The specific text chunk being processed.
+
+            Returns:
+                A list of extracted Triple objects.
+
+            Raises:
+                BaseError: Propagates any `BaseError` from parsing, or wraps unexpected 
+                    exceptions into a `BaseError`.
+            """
             async with self.limiter:
                 try:
                     prompt = self._build_prompt(chunk.text, chunk.metadata.get("title", ""))
@@ -194,7 +215,7 @@ class TripleExtractor(Extractor):
         self, triples: List[Triple], chunks: List[TextChunk]
     ) -> List[Triple]:
         """
-        Group candidate triples by their source chunk and validate them concurrently via the LLM.
+        Group candidate triples by their source chunk and validate them via the LLM.
 
         Args:
             triples: List of previously extracted candidate triples.
@@ -213,6 +234,16 @@ class TripleExtractor(Extractor):
                 triples_by_chunk[chunk_id].append(t)
 
         async def _validate_chunk(chunk: TextChunk, chunk_triples: List[Triple]) -> List[Triple]:
+            """
+            Validate candidate triples via the LLM.
+
+            Args:
+                triples: List of previously extracted candidate triples.
+                chunks: List of text chunks that serve as the ground truth context.
+
+            Returns:
+                A filtered list of valid triples that are directly supported by the text.
+            """
             async with self.limiter:
                 try:
                     prompt = self._build_validation_prompt(chunk.text, chunk_triples)
